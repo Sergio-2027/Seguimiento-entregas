@@ -24,20 +24,58 @@ const distKm = (lat1, lng1, lat2, lng2) => {
 }
 const minutos = (km, vel) => Math.round(km / vel * 60)
 
-// Réplica virtual de cada viaje: toma datos reales y calcula ETA, odómetro y combustible
-function gemelo(rows, vel) {
+// ---- Tránsito: niveles 0 = fluido (verde), 1 = lento (amarillo), 2 = congestión (rojo) ----
+const NIVEL_COLOR = [[30, 160, 70], [240, 190, 0], [220, 40, 40]]
+const NIVEL_TXT = ['Tránsito fluido', 'Tránsito lento', 'Congestión']
+const TXT_COLOR = ['#1ea046', '#b58900', '#c33']
+// Zonas ficticias para el simulacro (centro, radio en km y nivel). Se pueden editar o agregar.
+const ZONAS_TRANSITO = [
+  { nombre: 'Microcentro', lat: -34.6037, lng: -58.3816, radioKm: 1.5, nivel: 2 },
+  { nombre: 'Once', lat: -34.6089, lng: -58.4059, radioKm: 1.2, nivel: 1 },
+  { nombre: 'Palermo', lat: -34.5780, lng: -58.4200, radioKm: 1.5, nivel: 1 },
+]
+// Nivel general según la velocidad simulada con el control deslizante
+const nivelPorVel = v => v < 15 ? 2 : v < VEL_BASE ? 1 : 0
+
+// Parte la línea del trayecto en tramos de ~250 m y le asigna un nivel a cada uno:
+// el de la velocidad simulada, o el de una zona si el tramo la atraviesa (se queda con el peor).
+function trayecto(coords, vel) {
+  const base = nivelPorVel(vel)
+  const segs = []
+  const cruza = new Set()
+  for (let i = 0; i < coords.length - 1; i++) {
+    const [x1, y1] = coords[i], [x2, y2] = coords[i + 1]   // [lng, lat]
+    const k = Math.max(1, Math.ceil(distKm(y1, x1, y2, x2) / 0.25))
+    for (let j = 0; j < k; j++) {
+      const a = j / k, b = (j + 1) / k, m = (a + b) / 2
+      const mLat = y1 + (y2 - y1) * m, mLng = x1 + (x2 - x1) * m
+      let nivel = base
+      for (const z of ZONAS_TRANSITO) {
+        if (distKm(mLat, mLng, z.lat, z.lng) <= z.radioKm) { cruza.add(z.nombre); nivel = Math.max(nivel, z.nivel) }
+      }
+      segs.push({ from: [x1 + (x2 - x1) * a, y1 + (y2 - y1) * a], to: [x1 + (x2 - x1) * b, y1 + (y2 - y1) * b], nivel })
+    }
+  }
+  return { segs, nivel: segs.reduce((mx, s) => Math.max(mx, s.nivel), 0), cruza: [...cruza] }
+}
+
+// Réplica virtual de cada viaje: toma datos reales y calcula ETA, odómetro y combustible.
+// "rutas" trae el recorrido por calles (si está disponible); si no, se usa la línea recta.
+function gemelo(rows, vel, rutas = {}) {
   return rows.map(r => {
     const l100 = r.consumo_l100 || L100_BASE
     const km = r.km_recorridos || 0                 // odómetro (real, medido por GPS)
     const usado = km * l100 / 100                   // combustible ya consumido
     if (r.estado !== 'En camino' || !r.lat) return { ...r, dist: null, km, usado }
-    const dist = distKm(r.lat, r.lng, r.destino_lat, r.destino_lng)
+    const ruta = rutas[r.id]
+    const dist = ruta ? ruta.km : distKm(r.lat, r.lng, r.destino_lat, r.destino_lng)
+    const tr = trayecto(ruta ? ruta.coords : [[r.lng, r.lat], [r.destino_lng, r.destino_lat]], vel)
     const plan = minutos(dist, VEL_BASE)
     const sim = minutos(dist, vel)
     const demora = sim - plan
     // combustible que falta: distancia restante + ralentí por la demora simulada
     const restante = dist * l100 / 100 + Math.max(0, demora) / 60 * RALENTI_LH
-    return { ...r, dist, plan, sim, demora, km, usado, restante, total: usado + restante }
+    return { ...r, dist, porCalles: !!ruta, plan, sim, demora, km, usado, restante, total: usado + restante, ...tr }
   })
 }
 
@@ -63,7 +101,31 @@ function Tablero() {
   const rows = useEntregas()
   const [vel, setVel] = useState(VEL_BASE)
   const [abierto, setAbierto] = useState(true)
-  const twin = gemelo(rows, vel)
+  const [rutas, setRutas] = useState({})   // id -> { coords, km } recorrido por calles
+  const pedidas = useRef({})               // control de pedidos de ruta (evita repetir de más)
+
+  // Pide a OSRM (ruteo gratuito sobre OpenStreetMap) el camino por calles desde el camión al destino.
+  // Se vuelve a pedir si el camión avanzó más de 150 m y pasaron al menos 10 s. Si falla, se usa la línea recta.
+  useEffect(() => {
+    rows.filter(r => r.estado === 'En camino' && r.lat && r.destino_lat).forEach(r => {
+      const p = pedidas.current[r.id]
+      if (p && (p.pidiendo || Date.now() - p.t < 10000 || (!p.fallo && distKm(p.lat, p.lng, r.lat, r.lng) < 0.15))) return
+      const mia = { lat: r.lat, lng: r.lng, t: Date.now(), pidiendo: true, fallo: false }
+      pedidas.current[r.id] = mia
+      const url = `https://router.project-osrm.org/route/v1/driving/${r.lng},${r.lat};${r.destino_lng},${r.destino_lat}?overview=full&geometries=geojson`
+      fetch(url)
+        .then(res => res.json())
+        .then(j => {
+          const ruta = j.routes && j.routes[0]
+          if (!ruta) { mia.fallo = true; return }
+          setRutas(prev => ({ ...prev, [r.id]: { coords: ruta.geometry.coordinates, km: ruta.distance / 1000 } }))
+        })
+        .catch(() => { mia.fallo = true })
+        .finally(() => { mia.pidiendo = false })
+    })
+  }, [rows])
+
+  const twin = gemelo(rows, vel, rutas)
   const enCamino = twin.filter(r => r.estado === 'En camino')
   const kmTotal = twin.reduce((s, r) => s + r.km, 0)
   const litrosTotal = twin.reduce((s, r) => s + r.usado, 0)
@@ -92,10 +154,21 @@ function Tablero() {
         return new BitmapLayer(p, { data: null, image: p.data, bounds: [west, south, east, north], tintColor: [80, 95, 125], desaturate: 0.4 })
       }
     }),
-    // Gemelo: línea entre la posición real del camión y su destino
-    new LineLayer({ id: 'trayecto', data: enCamino.filter(r => r.dist !== null),
-      getSourcePosition: d => [d.lng, d.lat], getTargetPosition: d => [d.destino_lng, d.destino_lat],
-      getColor: [255, 140, 0], getWidth: 3, widthUnits: 'pixels' }),
+    // Zonas de tránsito (ficticias): verde fluido, amarillo lento, rojo congestión
+    new ScatterplotLayer({ id: 'zonas-transito', data: ZONAS_TRANSITO, pickable: true,
+      getPosition: d => [d.lng, d.lat], getRadius: d => d.radioKm * 1000, radiusUnits: 'meters',
+      getFillColor: d => [...NIVEL_COLOR[d.nivel], 45], stroked: true,
+      getLineColor: d => [...NIVEL_COLOR[d.nivel], 160], getLineWidth: 1, lineWidthUnits: 'pixels' }),
+    // Gemelo: recorrido del camión al destino, coloreado tramo a tramo según el tránsito
+    new LineLayer({ id: 'trayecto', data: enCamino.flatMap(r => r.segs || []),
+      getSourcePosition: d => d.from, getTargetPosition: d => d.to,
+      getColor: d => NIVEL_COLOR[d.nivel], getWidth: 6, widthUnits: 'pixels' }),
+    // Etiqueta con la distancia y el tiempo simulado, sobre la mitad del recorrido
+    new TextLayer({ id: 'etiquetas-trayecto', data: enCamino.filter(r => r.dist !== null && r.segs && r.segs.length),
+      getPosition: d => d.segs[Math.floor(d.segs.length / 2)].from,
+      getText: d => `${d.dist.toFixed(1)} km | ${d.sim} min`,
+      getSize: 14, sizeUnits: 'pixels', getColor: [20, 20, 20],
+      background: true, getBackgroundColor: [255, 255, 255, 230], backgroundPadding: [4, 2] }),
     new ScatterplotLayer({ id: 'destinos', data: rows, pickable: true,
       getPosition: d => [d.destino_lng, d.destino_lat], getFillColor: d => COLOR[d.estado],
       getRadius: 10, radiusUnits: 'pixels' }),
@@ -110,12 +183,20 @@ function Tablero() {
         <h2 style={{ margin: 0, fontSize: 20 }}>Seguimiento de Entregas en Vivo <span style={{ color: '#4ade80', fontSize: 12, marginLeft: 8 }}>● EN VIVO</span></h2>
         <div style={{ display: 'flex', gap: 10, marginTop: 10, flexWrap: 'wrap' }}>
           {kpis.map(([l, v]) => <div key={l} style={{ background: '#1e293b', borderRadius: 10, padding: '8px 14px', minWidth: 90 }}><b style={{ fontSize: 24 }}>{v}</b><div style={{ fontSize: 11, color: '#94a3b8' }}>{l}</div></div>)}
+          <div style={{ alignSelf: 'center', fontSize: 12, color: '#cbd5e1', marginLeft: 8 }}>
+            <b>Línea:</b>{' '}
+            {NIVEL_TXT.map((t, i) => (
+              <span key={t} style={{ marginRight: 8, whiteSpace: 'nowrap' }}>
+                <span style={{ display: 'inline-block', width: 10, height: 10, borderRadius: 5, marginRight: 3, background: `rgb(${NIVEL_COLOR[i]})` }} />{t}
+              </span>
+            ))}
+          </div>
           <span style={{ marginLeft: 'auto', alignSelf: 'center', display: 'flex', gap: 16 }}><a href="#/flota" style={{ color: '#38bdf8' }}>Flota y optimización →</a><a href="#/chofer" style={{ color: '#38bdf8' }}>App chofer →</a></span>
         </div>
       </div>
 
       <DeckGL initialViewState={{ longitude: -58.43, latitude: -34.60, zoom: 11.5 }} controller layers={layers}
-        getTooltip={({ object: o }) => o && `Pedido: ${o.pedido}\nCliente: ${o.cliente}\nEstado: ${o.estado}\nChofer: ${o.chofer || '-'}\nKm recorridos: ${(o.km_recorridos || 0).toFixed(1)}`} />
+        getTooltip={({ object: o }) => !o ? null : o.radioKm ? `Zona: ${o.nombre}\nTránsito: ${NIVEL_TXT[o.nivel]}` : `Pedido: ${o.pedido}\nCliente: ${o.cliente}\nEstado: ${o.estado}\nChofer: ${o.chofer || '-'}\nKm recorridos: ${(o.km_recorridos || 0).toFixed(1)}`} />
 
       <div style={ATRIB}>© OpenStreetMap contributors</div>
       {/* Panel del gemelo digital */}
@@ -142,6 +223,10 @@ function Tablero() {
               <div style={{ fontSize: 12, color: '#666', marginTop: 4 }}>
                 Supuestos: consumo {L100_BASE} L/100 km · ralentí {RALENTI_LH} L/h en demora
               </div>
+              <div style={{ fontSize: 12, color: '#666', marginTop: 2 }}>
+                Color de la línea: verde desde {VEL_BASE} km/h · amarillo entre 15 y {VEL_BASE} km/h · rojo por debajo de 15 km/h.
+                Si el recorrido pasa por una zona del mapa, ese tramo toma el color de la zona si es peor.
+              </div>
             </div>
 
             {enCamino.length === 0 && <p style={{ fontSize: 14, color: '#666' }}>No hay viajes en camino. Iniciá uno desde la app chofer.</p>}
@@ -153,7 +238,9 @@ function Tablero() {
                 {r.dist === null
                   ? <span style={{ color: '#666' }}>Esperando señal GPS del chofer…</span>
                   : <>
-                      Distancia al destino: {r.dist.toFixed(1)} km<br />
+                      Distancia al destino: {r.dist.toFixed(1)} km <small>{r.porCalles ? '(por calles)' : '(en línea recta)'}</small><br />
+                      Tránsito en el recorrido: <b style={{ color: TXT_COLOR[r.nivel] }}>{NIVEL_TXT[r.nivel]}</b>
+                      {r.cruza.length > 0 && ` – pasa por ${r.cruza.join(', ')}`}<br />
                       ETA planificada: {r.plan} min · ETA simulada: <b>{r.sim} min</b>{' '}
                       <span style={{ color: r.demora > 0 ? '#c33' : r.demora < 0 ? '#1ea046' : '#666' }}>
                         ({r.demora > 0 ? '+' : ''}{r.demora} min)
@@ -185,6 +272,7 @@ function Chofer() {
   const [km, setKm] = useState(0)
   const [pos, setPos] = useState(null)
   const [gps, setGps] = useState('apagado')
+  const [errGuardar, setErrGuardar] = useState('')
   const watch = useRef(null), ultimo = useRef(0), kmRef = useRef(0), previo = useRef(null), lock = useRef(null)
   const yo = nombre.trim()
 
@@ -218,6 +306,7 @@ function Chofer() {
         setKm(kmRef.current)
       }
       actualizar(r.id, { lat: la, lng: lo, km_recorridos: kmRef.current })
+        .then(({ error }) => setErrGuardar(error ? error.message : ''))
     }, () => setGps('error'), { enableHighAccuracy: true })
   }
 
@@ -261,6 +350,8 @@ function Chofer() {
           <Dato l="Km del día" v={kmDia.toFixed(1)} />
           <Dato l="Combustible (L)" v={(kmDia * L100_BASE / 100).toFixed(1)} />
         </div>
+
+        {errGuardar && <p style={{ color: C.rojo, fontSize: 13 }}>No se pudo guardar la posición: {errGuardar}</p>}
 
         {enCurso && (() => {
           const escucha = activo === enCurso.id
